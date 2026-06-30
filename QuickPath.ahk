@@ -4,7 +4,7 @@
 /*
 ===============================================================================
 Title:        QuickPath
-Version:      12-17-2025 
+Version:      6-30-2026 
 Made by:      kunkel321
 AHK forum:    https://www.autohotkey.com/boards/viewtopic.php?f=83&t=134987
 GitHub repo:  https://github.com/kunkel321/QuickPath
@@ -13,6 +13,7 @@ QuickPath has a minimal interface.  When a Windows 'Open' or 'Save as' dialog is
 */
 
 class QuickPath {
+    static AppName := "QuickPath"  ; Define app name for use in menu
     static UserHotKey := "!q" ; Set custom hotkey here (only)
     static UserDopusPath := "\GPSoftware\Directory Opus\" ; DOpus path with \backSlashes\
     static hActvWnd := ""  ; Handle to previously active window
@@ -99,8 +100,13 @@ class QuickPath {
     }
 
     static IsFileDialog(hwnd) { ; Verify if window is actually a file dialog
-        if WinGetProcessName("ahk_id " hwnd) = "cmd.exe" ; Skip command prompt windows
+        try {
+            if WinGetProcessName("ahk_id " hwnd) = "cmd.exe" ; Skip command prompt windows
+                return false
+        } catch Error as e {
+            ; Window may be hung/unresponsive (e.g. "Access is denied") - treat as not a file dialog
             return false
+        }
             
         ; Initialize control detection flags
         _SysListView321 := 0
@@ -368,7 +374,7 @@ class QuickPath {
             . (inStr(this.UserHotKey, "!")?"Alt+":"") 
             . (inStr(this.UserHotKey, "#")?"Win+":"") 
             . (StrUpper(SubStr(this.UserHotKey, -1)))
-        folderMenu.Add("Cancel " appName " -- " hkVerbose " will re-show menu", (*) => {})
+        folderMenu.Add("Cancel " this.AppName " -- " hkVerbose " will re-show menu", (*) => {})
         
         ; Double check window is still active before showing menu
         if WinActive("ahk_id " this.hActvWnd) {
@@ -423,7 +429,7 @@ StartUpQP(*) {
         FileDelete(A_Startup "\" appName ".lnk")
 		MsgBox("" appName " will NO LONGER auto start with Windows.",, 4096)
 	} Else {
-        FileCreateShortcut(A_WorkingDir "\" appName ".exe", A_Startup "\" appName ".lnk"
+        FileCreateShortcut(A_ScriptFullPath, A_Startup "\" appName ".lnk"
         , A_WorkingDir, "", "", "shell32.dll", "", "283") ; Change icon if needed.
 		MsgBox("" appName " will now auto start with Windows.",, 4096)
 	}
