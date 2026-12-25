@@ -4,11 +4,11 @@
 /*
 ===============================================================================
 Title:        QuickPath
-Version:      6-30-2026 
+Version:      12-24-2026 
 Made by:      kunkel321
 AHK forum:    https://www.autohotkey.com/boards/viewtopic.php?f=83&t=134987
 GitHub repo:  https://github.com/kunkel321/QuickPath
-QuickPath has a minimal interface.  When a Windows 'Open' or 'Save as' dialog is opened, whatever (if any) folders are open in XYplorer, DirectoryOpus, or Windows 10 Explorer, will be listed in a popup menu.  Click a menu item to quickly add that folder to the Windows dialog. Active DOpus or Xyplorer tabs are marked with a blue arrow icon.  QuickPath was inspired by the AHK v1 app, QuickSwitch by NotNull, which has the  same functionality. https://www.voidtools.com/forum/viewtopic.php?f=2&t=9881 Some of the code came from the AHK v2 app, QuickerAccess by william_ahk.  https://www.autohotkey.com/boards/viewtopic.php?f=83&t=134379&sid The XYplorer parts are based on FileManRedirect by WKen https://www.autohotkey.com/boards/viewtopic.php?f=83&t=135693  Claude AI was used extensively, though hours of human input was needed.  An additional important update from WKen made the cmd window flicker go away. :)   QuickPath has not been tested on Win 11.
+QuickPath has a minimal interface.  When a Windows 'Open' or 'Save as' dialog is opened, whatever (if any) folders are open in XYplorer, DirectoryOpus, or Windows 10 Explorer, will be listed in a popup menu.  Click a menu item to quickly add that folder to the Windows dialog. Active DOpus or Xyplorer tabs are marked with a blue arrow icon.  QuickPath was inspired by the AHK v1 app, QuickSwitch by NotNull, which has the  same functionality. https://www.voidtools.com/forum/viewtopic.php?f=2&t=9881 Some of the code came from the AHK v2 app, QuickerAccess by william_ahk.  https://www.autohotkey.com/boards/viewtopic.php?f=83&t=134379&sid The XYplorer parts are based on FileManRedirect by WKen https://www.autohotkey.com/boards/viewtopic.php?f=83&t=135693  Claude AI was used extensively, though hours of human input was needed.  An additional important update from WKen made the cmd window flicker go away. :)   QuickPath has been tested on Win 10 and 11.
 ;===============================================================================
 */
 
@@ -23,10 +23,14 @@ class QuickPath {
     static checkTimeout := 2000  ; Time to wait before checking again (2 seconds)
     static XYplorerMaxTabLoops := 5  ; Max number of tabs to check per pane in XYplorer (recommend setting to 2-5)
     static XYplorerClipWaitTimeout := 0.25  ; ClipWait timeout in seconds (0.2-0.5 recommended, too low = missing paths)
+    static XYplorerMsgTimeout := 1000  ; Max ms to wait for XYplorer to answer each query (raise if XYplorer paths go missing)
+    static XYplorerStepTitle := "Stepping through a Script"  ; Title of XYplorer's Step Mode window (change if XYplorer isn't in English)
     static pathsCache := []  ; Cache for found paths
     static activeTabsCache := Map()  ; New: Store which paths are in active tabs
     static lastDialogHwnd := 0  ; Last dialog window we checked
     static hotkeyBound := false
+    static menuX := 140, menuY := 81  ; Where the menu (and Step Mode tip) appears, relative to the dialog
+    static tipHwnd := 0  ; Handle of the Step Mode tip
 
     ; Initialization
     static __New() {
@@ -207,27 +211,51 @@ class QuickPath {
     }
 
     static QueryXYplorerPath(xyHwnd, message) { ; Query XYplorer and get clipboard result
+        if this.XYplorerIsStepping(xyHwnd) ; Step Mode window is up, so XYplorer can't answer
+            return ""
         try {
-            savedClip := A_Clipboard
-            A_Clipboard := ""
+            A_Clipboard := "" ; GetXYplorerPaths() saves and restores the user's clipboard
             
             ; Send the message
             this.SendXYplorerMessage(xyHwnd, message)
             
-            ; Wait for response with configurable timeout
-            if ClipWait(this.XYplorerClipWaitTimeout) {
-                result := A_Clipboard
-                A_Clipboard := savedClip
-                return Trim(result)
-            }
+            if this.XYplorerIsStepping(xyHwnd) ; Our query just triggered the Step Mode window
+                return ""
             
-            A_Clipboard := savedClip
+            ; Wait for response with configurable timeout
+            if ClipWait(this.XYplorerClipWaitTimeout)
+                return Trim(A_Clipboard)
             return ""
         }
         catch as e {
             return ""
         }
     }
+
+    static XYplorerIsStepping(xyHwnd) { ; If XYplorer's Step Mode window is open, show a tip and return true
+        try {
+            stepHwnd := WinExist(this.XYplorerStepTitle " ahk_pid " WinGetPID("ahk_id " xyHwnd))
+            if !stepHwnd
+                return false
+            if WinExist("ahk_id " this.hActvWnd) { ; Same spot where the menu appears
+                WinGetPos &x, &y, , , "ahk_id " this.hActvWnd
+                x += this.menuX, y += this.menuY
+            } else { ; File dialog is gone, so use the bottom of the Step Mode window
+                WinGetPos &x, &y, , &h, "ahk_id " stepHwnd
+                y += h
+            }
+            CoordMode "ToolTip", "Screen"
+            this.tipHwnd := ToolTip("XYplorer's Step Mode is on, so " this.AppName " can't read its folders.`n"
+                . "To turn it off: click 'Cancel Script', then press Ctrl+Alt+S in XYplorer.", x, y)
+            SetTimer this.HideTip, -10000
+            return true
+        }
+        catch {
+            return false ; Window closed while we were looking at it
+        }
+    }
+
+    static HideTip := () => ToolTip() ; Kept as one object, so that repeat calls restart the same timer
 
     static GetXYplorerPaths() { ; Get paths from XYplorer using WM_COPYDATA messaging
         paths := []
@@ -238,48 +266,59 @@ class QuickPath {
         if hwndList.Length = 0
             return paths
         
-        loop hwndList.Length {
-            xyHwnd := hwndList[A_Index]
+        ; Save everything on the clipboard (images and formatted text too), once for all of the queries
+        try
+            savedClip := ClipboardAll()
+        catch
+            return paths ; Couldn't save it, so don't risk wiping it
+        
+        try {
+            loop hwndList.Length {
+                xyHwnd := hwndList[A_Index]
             
-            ; Get the currently active path (this is the active tab)
-            activePath := this.QueryXYplorerPath(xyHwnd, "::copytext get('path', a);")
-            if activePath && !this.PathInList(paths, activePath) {
-                paths.Push(activePath)
-                ; Mark this as active (it's the currently displayed path in active pane)
-                this.activeTabsCache[activePath] := "1"
-            }
+                ; Get the currently active path (this is the active tab)
+                activePath := this.QueryXYplorerPath(xyHwnd, "::copytext get('path', a);")
+                if activePath && !this.PathInList(paths, activePath) {
+                    paths.Push(activePath)
+                    ; Mark this as active (it's the currently displayed path in active pane)
+                    this.activeTabsCache[activePath] := "1"
+                }
             
-            ; Get inactive pane path (if different)
-            inactivePath := this.QueryXYplorerPath(xyHwnd, "::copytext get('path', i);")
-            if inactivePath && !this.PathInList(paths, inactivePath) {
-                paths.Push(inactivePath)
-                ; Mark if this pane is the active one (it shouldn't be, but mark anyway for consistency)
-                this.activeTabsCache[inactivePath] := "0"
-            }
+                ; Get inactive pane path (if different)
+                inactivePath := this.QueryXYplorerPath(xyHwnd, "::copytext get('path', i);")
+                if inactivePath && !this.PathInList(paths, inactivePath) {
+                    paths.Push(inactivePath)
+                    ; Mark if this pane is the active one (it shouldn't be, but mark anyway for consistency)
+                    this.activeTabsCache[inactivePath] := "0"
+                }
             
-            ; Get other tabs from active pane - these are not the current active tab
-            loop this.XYplorerMaxTabLoops {
-                tabPath := this.QueryXYplorerPath(xyHwnd, "::copytext gettoken(get('Tabs_sf', '|', 'a'), " A_Index ", '|');")
-                if !tabPath  ; Stop if no result
-                    break
-                if !this.PathInList(paths, tabPath) {
-                    paths.Push(tabPath)
-                    ; These tabs exist but are not the active tab
-                    this.activeTabsCache[tabPath] := "0"
+                ; Get other tabs from active pane - these are not the current active tab
+                loop this.XYplorerMaxTabLoops {
+                    tabPath := this.QueryXYplorerPath(xyHwnd, "::copytext gettoken(get('Tabs_sf', '|', 'a'), " A_Index ", '|');")
+                    if !tabPath  ; Stop if no result
+                        break
+                    if !this.PathInList(paths, tabPath) {
+                        paths.Push(tabPath)
+                        ; These tabs exist but are not the active tab
+                        this.activeTabsCache[tabPath] := "0"
+                    }
+                }
+            
+                ; Get tabs from inactive pane
+                loop this.XYplorerMaxTabLoops {
+                    tabPath := this.QueryXYplorerPath(xyHwnd, "::copytext gettoken(get('Tabs_sf', '|', 'i'), " A_Index ", '|');")
+                    if !tabPath  ; Stop if no result
+                        break
+                    if !this.PathInList(paths, tabPath) {
+                        paths.Push(tabPath)
+                        ; Tabs in inactive pane are definitely not active
+                        this.activeTabsCache[tabPath] := "0"
+                    }
                 }
             }
-            
-            ; Get tabs from inactive pane
-            loop this.XYplorerMaxTabLoops {
-                tabPath := this.QueryXYplorerPath(xyHwnd, "::copytext gettoken(get('Tabs_sf', '|', 'i'), " A_Index ", '|');")
-                if !tabPath  ; Stop if no result
-                    break
-                if !this.PathInList(paths, tabPath) {
-                    paths.Push(tabPath)
-                    ; Tabs in inactive pane are definitely not active
-                    this.activeTabsCache[tabPath] := "0"
-                }
-            }
+        }
+        finally {
+            A_Clipboard := savedClip
         }
         
         return paths
@@ -305,7 +344,7 @@ class QuickPath {
             NumPut("Ptr", StrPtr(message), COPYDATA, A_PtrSize * 2)  ; lpData - use StrPtr directly!
             
             ; Send using SendMessageTimeout for better reliability
-            DllCall("User32.dll\SendMessageTimeout", "Ptr", xyHwnd, "UInt", 74, "Ptr", 0, "Ptr", COPYDATA, "UInt", 2, "UInt", 3000, "PtrP", Result:=0, "Ptr")
+            DllCall("User32.dll\SendMessageTimeout", "Ptr", xyHwnd, "UInt", 74, "Ptr", 0, "Ptr", COPYDATA, "UInt", 2, "UInt", this.XYplorerMsgTimeout, "PtrP", Result:=0, "Ptr")
         }
         catch as e {
             ; Silently fail
@@ -381,7 +420,12 @@ class QuickPath {
             ; Get window position to verify menu placement
             WinGetPos &winX, &winY, &winWidth, &winHeight, "ahk_id " this.hActvWnd
             if (winX != "" && winY != "") {  ; Only show menu if we got valid window position
-                folderMenu.Show(140, 81)
+                menuY := this.menuY
+                if this.tipHwnd && WinExist("ahk_id " this.tipHwnd) { ; Step Mode tip is showing, so put the menu below it
+                    WinGetPos , , , &tipHeight, "ahk_id " this.tipHwnd
+                    menuY += tipHeight + 4
+                }
+                folderMenu.Show(this.menuX, menuY)
             }
         }
     }
@@ -398,12 +442,65 @@ class QuickPath {
         WinActivate(this.hActvWnd)
         if SubStr(path, -1) != "\" ; Make sure path ends with a backslash
             path .= "\"
-        ; Set path in dialog's edit control
-        ControlSetText path, "Edit1", this.hActvWnd 
-        Sleep 50
-        ControlSend "{Enter}", "Edit1", this.hActvWnd
-        Sleep 50
-        ControlFocus "Edit1", this.hActvWnd
+        try {
+            originalText := ControlGetText("Edit1", this.hActvWnd) ; Usually the file name
+            if this.DialogIsInFolder(path) { ; Already there, so leave the file name alone
+                if this.SamePath(originalText, path) ; Clear a path that was left behind earlier
+                    ControlSetText "", "Edit1", this.hActvWnd
+                ControlFocus "Edit1", this.hActvWnd
+                return
+            }
+            ; Set path in dialog's edit control
+            ControlSetText path, "Edit1", this.hActvWnd
+            Sleep 50
+            ControlSend "{Enter}", "Edit1", this.hActvWnd
+            ; Wait (up to 1 second) for the dialog to accept the path
+            loop 20 {
+                Sleep 50
+                if (ControlGetText("Edit1", this.hActvWnd) != path)
+                    break
+            }
+            ; Path is still in the box. Only put the file name back if the folder really did change,
+            ; otherwise the file could get saved to the wrong folder.
+            if (ControlGetText("Edit1", this.hActvWnd) = path) && this.DialogIsInFolder(path)
+                ControlSetText this.SamePath(originalText, path) ? "" : originalText, "Edit1", this.hActvWnd
+            ControlFocus "Edit1", this.hActvWnd
+        }
+        catch {
+            ; Dialog was closed while we were working with it
+        }
+    }
+
+    static SamePath(pathA, pathB) => RTrim(pathA, "\") = RTrim(pathB, "\") ; Compare, ignoring trailing backslash
+
+    static DialogIsInFolder(path) { ; Check whether the dialog is already showing this folder
+        current := this.GetDialogFolder()
+        if (current = "")
+            return false ; Couldn't tell
+        if this.SamePath(current, path)
+            return true
+        ; The address bar shows only a name for these, e.g. "Address: Documents"
+        for known in [A_Desktop, A_MyDocuments] {
+            SplitPath known, &knownName
+            if this.SamePath(known, path) && (current = knownName)
+                return true
+        }
+        return false
+    }
+
+    static GetDialogFolder() { ; Read the folder from the dialog's address bar ("Address: C:\Some\Folder")
+        try {
+            for ctrlHwnd in WinGetControlsHwnd("ahk_id " this.hActvWnd) {
+                if (WinGetClass("ahk_id " ctrlHwnd) != "ToolbarWindow32")
+                    continue
+                parentHwnd := DllCall("GetParent", "Ptr", ctrlHwnd, "Ptr")
+                if (WinGetClass("ahk_id " parentHwnd) != "Breadcrumb Parent")
+                    continue
+                if RegExMatch(ControlGetText(ctrlHwnd), "^[^:]*: (.+)$", &match)
+                    return match[1]
+            }
+        }
+        return "" ; Older style dialog, or the address bar couldn't be read
     }
 }
 
